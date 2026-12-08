@@ -52,6 +52,38 @@
       </tbody>
     </table></div>
 
+    <!-- 区域台账恢复结果 -->
+    <h3 style="margin-top: 24px">区域台账恢复</h3>
+    <div class="storage-cards">
+      <div class="storage-card" v-for="info in recoveryInfo" :key="info.label">
+        <span class="storage-label">{{ info.label }}</span>
+        <strong class="storage-value" :class="{ 'error-text': info.warn }">{{ info.value }}</strong>
+      </div>
+    </div>
+    <div class="table-scroll" v-if="conflicts.length" style="margin-top: 12px">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>区域编号</th>
+            <th>区域名称</th>
+            <th>所属厂区</th>
+            <th>来源</th>
+            <th>待核原因</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in conflicts" :key="String(row.id)">
+            <td>{{ row['区域编号'] }}</td>
+            <td>{{ row['区域名称'] }}</td>
+            <td>{{ row['所属厂区'] }}</td>
+            <td>{{ sourceLabel(String(row._source)) }}</td>
+            <td class="error-text">{{ row._conflict }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p class="page-desc" style="margin-top: 8px">同号不同厂区或迟到写入互撞的登记不会互相覆盖，保留在此处待班长核对处理。</p>
+    </div>
+
     <!-- 存储信息 -->
     <h3 style="margin-top: 24px">本地存储</h3>
     <div class="storage-cards">
@@ -83,13 +115,36 @@ import { getPendingQueue, removeQueueItem } from '@/data/local-store'
 import { clearAllCaches } from '@/pwa/register'
 import { allRowsSync } from '@/data/local-store'
 import { MODULES } from '@/data/modules'
-import type { OfflineQueueItem } from '@/data/types'
+import { lastAreaRecoveryReport, listAreaConflictEntries } from '@/api/local-service'
+import type { AreaRecoveryReport, EntryRow, OfflineQueueItem } from '@/data/types'
 
 const { status, isOnline, lastOnlineTime } = useNetworkStatus()
 const queue = ref<OfflineQueueItem[]>([])
 const syncing = ref(false)
 const syncResult = ref<{ synced: number; failed: number } | null>(null)
 const lastSyncTime = ref(Date.now())
+const recoveryReport = ref<AreaRecoveryReport | null>(lastAreaRecoveryReport())
+const conflicts = ref<EntryRow[]>([])
+
+const recoveryInfo = computed(() => {
+  const report = recoveryReport.value
+  return [
+    { label: '恢复有效区域', value: report ? report.recovered : 0, warn: false },
+    { label: '去重重复登记', value: report ? report.deduped : 0, warn: false },
+    { label: '待核冲突', value: report ? report.conflicts : 0, warn: (report?.conflicts ?? 0) > 0 },
+    { label: '回写路线', value: report ? report.routesLinked : 0, warn: false },
+    { label: '未匹配路线', value: report ? report.routesUnmatched : 0, warn: (report?.routesUnmatched ?? 0) > 0 },
+  ]
+})
+
+function sourceLabel(source: string): string {
+  const map: Record<string, string> = {
+    'indexeddb': '主库',
+    'local-storage': '本地副本',
+    'seed': '示例数据',
+  }
+  return map[source] ?? source
+}
 
 const networkClass = computed(() => ({ 'network-online': isOnline.value, 'network-offline': !isOnline.value, 'network-reconnecting': status.value === 'reconnecting' }))
 const statusText = computed(() => status.value === 'online' ? '在线' : status.value === 'reconnecting' ? '同步中' : '离线')
@@ -164,7 +219,19 @@ function resetAll() {
   }
 }
 
-onMounted(loadQueue)
+async function loadRecovery() {
+  recoveryReport.value = lastAreaRecoveryReport()
+  try {
+    conflicts.value = await listAreaConflictEntries()
+  } catch {
+    conflicts.value = []
+  }
+}
+
+onMounted(() => {
+  void loadQueue()
+  void loadRecovery()
+})
 </script>
 
 <style scoped>

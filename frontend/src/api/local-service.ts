@@ -1,7 +1,8 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows, enqueueOffline, allRowsSync } from '@/data/local-store'
-import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress } from '@/data/types'
+import { allRows, listRows, resetRows, saveRows, enqueueOffline, allRowsSync, recoverOnStartup, getRecoveryReport } from '@/data/local-store'
+import type { ActionResult, AreaRecoveryReport, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress } from '@/data/types'
 import { domainFor } from '@/domain'
+import { AREA_MODULE, listAreaConflicts, effectiveAreaIndex, upsertArea } from '@/domain/area-recovery'
 
 // 会写进数据的「往回走」动作
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -38,7 +39,18 @@ export async function createEntry(key: string, values: Record<string, string>): 
     status: meta.statuses[0],
     pending: true,
     abnormal: false,
+    _updatedAt: Date.now(),
+    _idempotencyKey: values.__idempotencyKey,
   }
+
+  if (key === AREA_MODULE) {
+    const result = upsertArea(rows, entry)
+    await saveRows(key, result.rows)
+    if (!result.created) return { ok: true, message: `${meta.entity}登记已存在，重复提交未重复建号` }
+    if (result.conflict) return { ok: true, message: `区域编号与已有登记不一致，已保留两份并标记待核，请班长核对` }
+    return { ok: true, message: `${meta.entity}已登记` }
+  }
+
   await saveRows(key, [...rows, entry])
   return { ok: true, message: `${meta.entity}已登记` }
 }
@@ -67,6 +79,7 @@ export async function runAction(key: string, id: number, action: string): Promis
     status: target,
     pending: target !== lastStatus && target !== '已确认',
     abnormal: NEGATIVE_ACTIONS.some(v => action.startsWith(v)),
+    _updatedAt: Date.now(),
   }
   const next = [...rows]
   next[index] = updated
@@ -74,59 +87,43 @@ export async function runAction(key: string, id: number, action: string): Promis
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
 }
 
-export function createEntrySync(key: string, values: Record<string, string>): ActionResult {
-  const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
-  if (missing.length) return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
-
-  const all = allRowsSync()
-  const rows = all[key] ?? []
-  const id = Math.max(0, ...rows.map(r => Number(r.id) || 0)) + 1
-  const entry: EntryRow = {
-    id,
-    ...Object.fromEntries(meta.fields.map(f => [f, values[f]?.trim() ?? ''])),
-    status: meta.statuses[0],
-    pending: true,
-    abnormal: false,
-  }
-
-  all[key] = [...rows, entry]
-  if (typeof window !== 'undefined' && window.localStorage) {
-    window.localStorage.setItem('patrol-notes:entries', JSON.stringify(all))
-  }
-
-  return { ok: true, message: `${meta.entity}已登记` }
+/**
+ * 离线即时执行：统一走异步全量落盘（IndexedDB 主库 + localStorage 本地副本），
+ * 不再只写 localStorage，避免重开后主库旧快照把新登记冲掉。
+ */
+export async function createEntrySync(key: string, values: Record<string, string>): Promise<ActionResult> {
+  return createEntry(key, values)
 }
 
-export function runActionSync(key: string, id: number, action: string): ActionResult {
-  const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
-  if (!target) return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
-
-  const all = allRowsSync()
-  const rows = all[key] ?? []
-  const index = rows.findIndex(r => Number(r.id) === id)
-  if (index < 0) return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
-
-  const lastStatus = meta.statuses[meta.statuses.length - 1]
-  const updated: EntryRow = {
-    ...rows[index],
-    status: target,
-    pending: target !== lastStatus && target !== '已确认',
-    abnormal: NEGATIVE_ACTIONS.some(v => action.startsWith(v)),
-  }
-  const next = [...rows]
-  next[index] = updated
-  all[key] = next
-  if (typeof window !== 'undefined' && window.localStorage) {
-    window.localStorage.setItem('patrol-notes:entries', JSON.stringify(all))
-  }
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+export async function runActionSync(key: string, id: number, action: string): Promise<ActionResult> {
+  return runAction(key, id, action)
 }
 
 export async function resetModule(key: string): Promise<PageResult> {
   await resetRows(key)
   return listEntries(key)
+}
+
+// ── 区域台账恢复（重开时从实际已受理的本地保存记录恢复） ──
+
+/** 启动恢复入口：合并主库与本地副本的区域登记，并把有效登记回写路线清单 */
+export function recoverAreaLedgerOnStartup(): Promise<AreaRecoveryReport | null> {
+  return recoverOnStartup()
+}
+
+/** 最近一次区域恢复结果（工作台 / 同步中心可展示） */
+export function lastAreaRecoveryReport(): AreaRecoveryReport | null {
+  return getRecoveryReport()
+}
+
+/** 待班长处理的区域冲突（同号不同厂区 / 迟到写入互撞） */
+export async function listAreaConflictEntries(): Promise<EntryRow[]> {
+  return listAreaConflicts(await listRows(AREA_MODULE))
+}
+
+/** 当前可接续的有效区域编号（工作台按编号继续排巡次） */
+export async function effectiveAreaCodes(): Promise<string[]> {
+  return [...effectiveAreaIndex(await listRows(AREA_MODULE)).keys()]
 }
 
 // ── 导出 ──
@@ -179,17 +176,22 @@ export function loadOverview(): OverviewResult {
 
 // ── 离线操作（入队 + 本地即时执行） ──
 export async function createEntryOffline(key: string, values: Record<string, string>): Promise<ActionResult> {
-  const result = createEntrySync(key, values)
+  // 同一笔提交共用幂等键：中断后接着保存 / 队列重放都只会产生一个有效登记
+  const idempotencyKey =
+    values.__idempotencyKey ?? `idem-${key}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
+  const stamped = { ...values, __idempotencyKey: idempotencyKey }
+  const result = await createEntrySync(key, stamped)
   if (result.ok) {
-    await enqueueOffline({ action: 'create', moduleKey: key, payload: values })
+    await enqueueOffline({ action: 'create', moduleKey: key, payload: stamped, idempotencyKey })
   }
   return result
 }
 
 export async function runActionOffline(key: string, id: number, action: string): Promise<ActionResult> {
-  const result = runActionSync(key, id, action)
+  const result = await runActionSync(key, id, action)
   if (result.ok) {
-    await enqueueOffline({ action: 'action', moduleKey: key, payload: { rowId: id, action } })
+    const idempotencyKey = `idem-${key}-action-${id}-${action}`
+    await enqueueOffline({ action: 'action', moduleKey: key, payload: { rowId: id, action }, idempotencyKey })
   }
   return result
 }

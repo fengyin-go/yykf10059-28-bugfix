@@ -1,11 +1,12 @@
 import type { EntryRow } from '@/data/types'
 import { listRows } from '@/data/local-store'
+import { resolveAreaForRoute } from './area-recovery'
 
 export const MODULE = 'route'
 export const ENTITY = '巡检路线'
 export const NAME = '巡检路线'
 export const OPERATION_TERM = "确认路线"
-export const FIELDS = ["路线名称", "起始点位", "终点点位", "预计耗时", "登记编号", "负责人", "生效版本", "附注"]
+export const FIELDS = ["路线名称", "起始点位", "终点点位", "预计耗时", "区域编号", "恢复状态", "登记编号", "负责人", "生效版本", "附注"]
 export const REQUIRED_FIELDS = ["路线名称", "起始点位", "终点点位"]
 export const STATUS_ORDER = ["草稿", "待确认", "已确认", "已撤回"]
 export const ACTION_RULES: Record<string, string> = {"确认路线": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
@@ -29,6 +30,16 @@ export function domainSnapshot(rows: EntryRow[]) {
       STATUS_ORDER.map((status) => [status, rows.filter((row) => row.status === status).length]),
     ),
   }
+}
+
+// ── 跨模块：路线详情按区域编号回到同一份区域台账 ──
+// 区域列表与路线详情页都来自同一份区域登记，不允许路线侧残留旧的区域副本。
+export async function getRouteArea(routeId: number): Promise<{ route: EntryRow | null; area: EntryRow | null }> {
+  const routes = await listRows('route')
+  const route = routes.find(r => Number(r.id) === routeId) ?? null
+  if (!route) return { route: null, area: null }
+  const areas = await listRows('area')
+  return { route, area: resolveAreaForRoute(route, areas) }
 }
 
 // ── 跨模块：路线签到点 ──

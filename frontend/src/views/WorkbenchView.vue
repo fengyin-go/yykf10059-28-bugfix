@@ -46,9 +46,15 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
+        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)" :class="{ 'row-conflict': row._conflict }">
+          <td v-for="column in meta.fields" :key="column">
+            {{ row[column] ?? '—' }}
+            <span v-if="column === '恢复状态' && row[column] === '待核'" class="badge badge-warning">待班长核对</span>
+          </td>
+          <td>
+            {{ row.status }}
+            <span v-if="row._conflict" class="badge badge-danger" :title="String(row._conflict)">待核冲突</span>
+          </td>
           <td class="row-actions">
             <button
               v-for="action in meta.actions"
@@ -73,7 +79,7 @@
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
-        <label v-for="field in meta.fields" :key="field" class="create-field">
+        <label v-for="field in editableFields" :key="field" class="create-field">
           <span>{{ field }}</span>
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
         </label>
@@ -112,6 +118,8 @@ const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
+// 恢复状态由区域台账恢复流程统一回写，不允许手工登记；区域编号仍可在路线上手工绑定
+const editableFields = computed(() => meta.fields.filter((field) => field !== '恢复状态'))
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
@@ -145,7 +153,7 @@ async function exportRows() {
 }
 
 function openCreate() {
-  createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+  createValues.value = Object.fromEntries(editableFields.value.map((field) => [field, '']))
   errorMessage.value = ''
   showCreate.value = true
 }
@@ -192,3 +200,26 @@ async function reload() {
 
 onMounted(reload)
 </script>
+
+<style scoped>
+.row-conflict {
+  background: #fffbeb;
+}
+.badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.badge-danger {
+  background: #fecaca;
+  color: #991b1b;
+}
+.badge-warning {
+  background: #fed7aa;
+  color: #9a3412;
+}
+</style>

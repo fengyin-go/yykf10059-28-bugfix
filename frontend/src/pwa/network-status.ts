@@ -74,14 +74,28 @@ export async function triggerSync(): Promise<{ synced: number; failed: number }>
     currentStatus.value = 'reconnecting'
     let synced = 0
     let failed = 0
+    const seenIdempotency = new Set<string>()
 
     for (const item of queue) {
       try {
+        // 重复提交（中断后接着保存产生的重号队列项）只放行一次
+        if (item.idempotencyKey) {
+          if (seenIdempotency.has(item.idempotencyKey)) {
+            await removeQueueItem(item.id)
+            synced++
+            continue
+          }
+          seenIdempotency.add(item.idempotencyKey)
+        }
         switch (item.action) {
           case 'create': {
-            const result = createEntrySync(
+            const payload = { ...(item.payload as Record<string, string>) }
+            if (item.idempotencyKey && !payload.__idempotencyKey) {
+              payload.__idempotencyKey = item.idempotencyKey
+            }
+            const result = await createEntrySync(
               item.moduleKey,
-              item.payload as Record<string, string>,
+              payload,
             )
             if (result.ok) {
               await removeQueueItem(item.id)
@@ -92,7 +106,7 @@ export async function triggerSync(): Promise<{ synced: number; failed: number }>
             break
           }
           case 'action': {
-            const result = runActionSync(
+            const result = await runActionSync(
               item.moduleKey,
               item.payload.rowId as number,
               item.payload.action as string,
